@@ -79,7 +79,7 @@ export default async function handler(req, res) {
         const boardId = params.get('board_id') || 'main';
         // board_id=all returns non-archived tasks across every board (used by overview.html)
         const result = boardId === 'all'
-          ? await turso('SELECT * FROM tasks WHERE (archived = 0 OR archived IS NULL) ORDER BY created DESC')
+          ? await turso('SELECT * FROM tasks WHERE (archived = 0 OR archived IS NULL) AND board_id NOT IN (SELECT id FROM boards WHERE archived = 1) ORDER BY created DESC')
           : await turso('SELECT * FROM tasks WHERE board_id = ? AND (archived = 0 OR archived IS NULL) ORDER BY created DESC', [boardId]);
         const tasks = result.rows.map(row => rowToTask(result.cols, row));
         return res.json({ version: '1.0', tasks });
@@ -161,15 +161,35 @@ export default async function handler(req, res) {
     // --- BOARDS ---
     if (type === 'boards') {
       if (req.method === 'GET') {
-        const boards = await turso('SELECT * FROM boards ORDER BY created ASC');
+        // Archived boards are excluded unless ?include_archived=1
+        const includeArchived = params.get('include_archived') === '1';
+        const boards = await turso(includeArchived
+          ? 'SELECT * FROM boards ORDER BY created ASC'
+          : 'SELECT * FROM boards WHERE (archived = 0 OR archived IS NULL) ORDER BY created ASC');
         const statuses = await turso('SELECT * FROM board_statuses ORDER BY board_id, position ASC');
+        const counts = await turso('SELECT board_id, COUNT(*) AS n FROM tasks GROUP BY board_id');
+        const countMap = {};
+        counts.rows.forEach(r => { countMap[r[0].value] = parseInt(r[1].value); });
         const boardList = boards.rows.map(row => rowToTask(boards.cols, row));
         const statusList = statuses.rows.map(row => rowToTask(statuses.cols, row));
-        boardList.forEach(b => { b.statuses = statusList.filter(s => s.board_id === b.id); });
+        boardList.forEach(b => {
+          b.archived = b.archived === '1';
+          b.task_count = countMap[b.id] || 0; // includes archived tasks
+          b.statuses = statusList.filter(s => s.board_id === b.id);
+        });
         return res.json({ boards: boardList });
       }
       if (req.method === 'POST') {
         const { name, id } = body;
+        // Archive / restore: { id, archived: true|false }
+        if (id && typeof body.archived === 'boolean') {
+          if (id === 'main') return res.status(400).json({ error: 'The main board cannot be archived' });
+          const found = await turso('SELECT id FROM boards WHERE id = ?', [id]);
+          if (!found.rows.length) return res.status(404).json({ error: 'Board not found' });
+          await turso('UPDATE boards SET archived = ?, archived_at = ? WHERE id = ?',
+            [body.archived ? 1 : 0, body.archived ? now : null, id]);
+          return res.json({ ok: true, id, archived: body.archived });
+        }
         if (!name) return res.status(400).json({ error: 'name required' });
         if (id) {
           const existing = await turso('SELECT id FROM boards WHERE id = ?', [id]);
@@ -188,6 +208,31 @@ export default async function handler(req, res) {
             [`${boardId}-${slug}`, boardId, sname, slug, pos]);
         }
         return res.json({ ok: true, id: boardId });
+      }
+      if (req.method === 'DELETE') {
+        // Permanent delete — archived boards only. { id, tasks: 'move'|'delete', move_to? }
+        const { id, tasks: mode, move_to } = body;
+        if (!id) return res.status(400).json({ error: 'id required' });
+        if (id === 'main') return res.status(400).json({ error: 'The main board cannot be deleted' });
+        const found = await turso('SELECT id, archived FROM boards WHERE id = ?', [id]);
+        if (!found.rows.length) return res.status(404).json({ error: 'Board not found' });
+        if (found.rows[0][1].value !== '1') return res.status(400).json({ error: 'Archive the board before deleting it' });
+        if (mode !== 'move' && mode !== 'delete') return res.status(400).json({ error: "tasks must be 'move' or 'delete'" });
+        let affected = 0;
+        if (mode === 'move') {
+          if (!move_to || move_to === id) return res.status(400).json({ error: 'move_to must be a different board' });
+          const target = await turso('SELECT id FROM boards WHERE id = ? AND (archived = 0 OR archived IS NULL)', [move_to]);
+          if (!target.rows.length) return res.status(400).json({ error: 'move_to must be an active board' });
+          // Tasks keep their status and their own archived flag (UI columns are fixed; per-board statuses are spec-08)
+          const r = await turso('UPDATE tasks SET board_id = ?, updated = ? WHERE board_id = ?', [move_to, now, id]);
+          affected = r.affected_row_count || 0;
+        } else {
+          const r = await turso('DELETE FROM tasks WHERE board_id = ?', [id]);
+          affected = r.affected_row_count || 0;
+        }
+        await turso('DELETE FROM board_statuses WHERE board_id = ?', [id]);
+        await turso('DELETE FROM boards WHERE id = ?', [id]);
+        return res.json({ ok: true, id, tasks: mode, affected });
       }
     }
 

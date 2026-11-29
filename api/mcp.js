@@ -61,13 +61,13 @@ async function githubWrite(path, content) {
 async function resolveBoardId(input) {
   if (!input) return { id: 'main', all: false };
   if (String(input).toLowerCase() === 'all') return { id: null, all: true };
-  const result = await turso('SELECT id, name FROM boards');
-  const boards = result.rows.map(row => ({ id: row[0].value, name: row[1].value }));
+  const result = await turso('SELECT id, name, archived FROM boards');
+  const boards = result.rows.map(row => ({ id: row[0].value, name: row[1].value, archived: row[2].value === '1' }));
   const exact = boards.find(b => b.id === input);
-  if (exact) return { id: exact.id, all: false };
+  if (exact) return { id: exact.id, name: exact.name, archived: exact.archived, all: false };
   const byName = boards.find(b => b.name.toLowerCase() === String(input).toLowerCase());
-  if (byName) return { id: byName.id, all: false };
-  const available = boards.map(b => `${b.id} (${b.name})`).join(', ');
+  if (byName) return { id: byName.id, name: byName.name, archived: byName.archived, all: false };
+  const available = boards.map(b => `${b.id} (${b.name}${b.archived ? ', archived' : ''})`).join(', ');
   throw new Error(`Board not found: "${input}". Available boards: ${available}`);
 }
 
@@ -108,7 +108,9 @@ const TOOLS = [
   { name: 'delete_task', description: 'Delete a task by id', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }},
   { name: 'find_task_by_external_id', description: 'Find a CTRL task by external system and task ID. Returns task or null.', inputSchema: { type: 'object', properties: { external_system: { type: 'string' }, external_task_id: { type: 'string' } }, required: ['external_system', 'external_task_id'] }},
   { name: 'find_tasks_by_crm_contact', description: 'Find all CTRL tasks linked to a CRM contact ID', inputSchema: { type: 'object', properties: { crm_contact_id: { type: 'string' } }, required: ['crm_contact_id'] }},
-  { name: 'get_boards', description: 'Get all boards', inputSchema: { type: 'object', properties: {}, required: [] } },
+  { name: 'get_boards', description: 'Get all active boards with their statuses. Archived boards are excluded unless include_archived is true.', inputSchema: { type: 'object', properties: {
+    include_archived: { type: 'boolean', description: 'Include archived boards (each has archived: true and archived_at)' }
+  }, required: [] } },
   { name: 'create_board', description: 'Create a new board', inputSchema: { type: 'object', properties: {
     name: { type: 'string', description: 'Board name' },
     label: { type: 'string', description: 'Optional label to filter tasks for this board' }
@@ -117,6 +119,18 @@ const TOOLS = [
     id: { type: 'string', description: 'Board ID or current name (case-insensitive) — call get_boards first if unsure' },
     name: { type: 'string', description: 'New board name' }
   }, required: ['id', 'name'] } },
+  { name: 'archive_board', description: 'Archive a board. Reversible: the board and its tasks are hidden from board lists and "all" queries, but nothing is changed or deleted. The main board cannot be archived.', inputSchema: { type: 'object', properties: {
+    id: { type: 'string', description: 'Board ID or name (case-insensitive)' }
+  }, required: ['id'] } },
+  { name: 'restore_board', description: 'Restore an archived board, exactly as it was.', inputSchema: { type: 'object', properties: {
+    id: { type: 'string', description: 'Board ID or name (case-insensitive) — use get_boards with include_archived to find it' }
+  }, required: ['id'] } },
+  { name: 'delete_board', description: 'PERMANENTLY delete a board. Cannot be undone. The board must already be archived. Only call when Ian has explicitly asked to delete it and said what to do with its tasks.', inputSchema: { type: 'object', properties: {
+    id: { type: 'string', description: 'Board ID or name (case-insensitive)' },
+    tasks: { type: 'string', enum: ['move', 'delete'], description: 'What happens to ALL tasks on the board (including archived ones): move them to another board, or delete them permanently' },
+    move_to: { type: 'string', description: 'Required when tasks is "move": active board ID or name to move tasks to' },
+    confirm_name: { type: 'string', description: 'Must exactly match the board\'s current name (case-sensitive)' }
+  }, required: ['id', 'tasks', 'confirm_name'] } },
   { name: 'get_labels', description: 'Get all task labels', inputSchema: { type: 'object', properties: {}, required: [] }},
   { name: 'add_label', description: 'Add a new label', inputSchema: { type: 'object', properties: { label: { type: 'string' } }, required: ['label'] }},
   { name: 'delete_label', description: 'Delete a label', inputSchema: { type: 'object', properties: { label: { type: 'string' } }, required: ['label'] }},
@@ -147,6 +161,9 @@ async function callTool(name, args) {
     if (!resolvedBoard.all) {
       conditions.push('board_id = ?');
       params.push(resolvedBoard.id);
+    } else {
+      // "all" excludes tasks on archived boards
+      conditions.push('board_id NOT IN (SELECT id FROM boards WHERE archived = 1)');
     }
 
     if (args.status) {
@@ -210,6 +227,7 @@ async function callTool(name, args) {
     const id = 'tm-' + Date.now();
     const resolvedBoard = await resolveBoardId(args.board_id);
     if (resolvedBoard.all) throw new Error('board_id cannot be "all" when adding a task — specify a real board.');
+    if (resolvedBoard.archived) throw new Error(`Board "${resolvedBoard.name}" is archived — restore it first (restore_board) or pick another board.`);
     await turso(
       'INSERT INTO tasks (id, title, notes, status, priority, duration, label, scheduled_on, due, recurring, crm_contact_id, external_system, external_task_id, board_id, created, updated, status_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [id, args.title, args.notes||null, args.status||'backlog', args.priority||null, args.duration||null, args.label||null, args.scheduled_on||null, args.due||null, args.recurring?1:0, args.crm_contact_id||null, args.external_system||null, args.external_task_id||null, resolvedBoard.id, now, now, now]
@@ -226,6 +244,7 @@ async function callTool(name, args) {
     if (args.board_id !== undefined) {
       const resolvedBoard = await resolveBoardId(args.board_id);
       if (resolvedBoard.all) throw new Error('board_id cannot be "all" when updating a task — specify a real board.');
+      if (resolvedBoard.archived) throw new Error(`Board "${resolvedBoard.name}" is archived — restore it first (restore_board) or pick another board.`);
       args.board_id = resolvedBoard.id;
     }
 
@@ -277,8 +296,11 @@ async function callTool(name, args) {
   }
 
   if (name === 'get_boards') {
-    const result = await turso('SELECT * FROM boards ORDER BY created ASC');
+    const result = await turso(args.include_archived
+      ? 'SELECT * FROM boards ORDER BY created ASC'
+      : 'SELECT * FROM boards WHERE (archived = 0 OR archived IS NULL) ORDER BY created ASC');
     const boards = result.rows.map(row => rowToTask(result.cols, row));
+    boards.forEach(b => { b.archived = b.archived === '1'; });
     // Get statuses for each board
     const statusResult = await turso('SELECT * FROM board_statuses ORDER BY board_id, position ASC');
     const statuses = statusResult.rows.map(row => rowToTask(statusResult.cols, row));
@@ -306,6 +328,45 @@ async function callTool(name, args) {
     if (resolved.all) throw new Error('Cannot rename "all" — specify a real board.');
     await turso('UPDATE boards SET name = ? WHERE id = ?', [args.name, resolved.id]);
     return `Board renamed to "${args.name}" (id: ${resolved.id})`;
+  }
+
+  if (name === 'archive_board' || name === 'restore_board') {
+    const archiving = name === 'archive_board';
+    const resolved = await resolveBoardId(args.id);
+    if (resolved.all) throw new Error('Specify a real board, not "all".');
+    if (resolved.id === 'main') throw new Error('The main board cannot be archived.');
+    if (archiving && resolved.archived) return `Board "${resolved.name}" is already archived.`;
+    if (!archiving && !resolved.archived) return `Board "${resolved.name}" is not archived.`;
+    await turso('UPDATE boards SET archived = ?, archived_at = ? WHERE id = ?', [archiving ? 1 : 0, archiving ? now : null, resolved.id]);
+    return archiving
+      ? `Board "${resolved.name}" archived (id: ${resolved.id}). Its tasks are hidden but untouched — restore_board brings it back.`
+      : `Board "${resolved.name}" restored (id: ${resolved.id}).`;
+  }
+
+  if (name === 'delete_board') {
+    const resolved = await resolveBoardId(args.id);
+    if (resolved.all) throw new Error('Specify a real board, not "all".');
+    if (resolved.id === 'main') throw new Error('The main board cannot be deleted.');
+    if (!resolved.archived) throw new Error(`Board "${resolved.name}" must be archived (archive_board) before it can be deleted.`);
+    if (args.confirm_name !== resolved.name) throw new Error(`confirm_name must exactly match the board name: "${resolved.name}".`);
+    if (args.tasks !== 'move' && args.tasks !== 'delete') throw new Error('tasks must be "move" or "delete".');
+    let affected = 0;
+    let target = null;
+    if (args.tasks === 'move') {
+      if (!args.move_to) throw new Error('move_to is required when tasks is "move".');
+      target = await resolveBoardId(args.move_to);
+      if (target.all || target.archived || target.id === resolved.id) throw new Error('move_to must be a different, active board.');
+      const r = await turso('UPDATE tasks SET board_id = ?, updated = ? WHERE board_id = ?', [target.id, now, resolved.id]);
+      affected = r.affected_row_count || 0;
+    } else {
+      const r = await turso('DELETE FROM tasks WHERE board_id = ?', [resolved.id]);
+      affected = r.affected_row_count || 0;
+    }
+    await turso('DELETE FROM board_statuses WHERE board_id = ?', [resolved.id]);
+    await turso('DELETE FROM boards WHERE id = ?', [resolved.id]);
+    return args.tasks === 'move'
+      ? `Board "${resolved.name}" permanently deleted. ${affected} task(s) moved to "${target.name}".`
+      : `Board "${resolved.name}" permanently deleted, along with ${affected} task(s).`;
   }
 
   if (name === 'get_labels') {
